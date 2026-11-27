@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.13
+
+- `archive.mjs --retry-failed` refetches only the URLs in `failures.json`. A 404 or 410 is marked expired and is not fetched again. The script rewrites the gallery so a recovered file is linked.
+- Gallery HTML escaping for tweet text, screen names, and folder names now has a regression test.
+
 ## 1.4.12
 
 - Chrome saves media progress every 25 downloads instead of only at the end. A large backfill could be stopped by Chrome before it finished, and it then restarted from zero on every run.
@@ -26,7 +31,7 @@
 
 ## 1.4.7
 
-- Gallery header and search bar now align with the content column instead of spanning the full window width, fixing the top-heavy look on wide screens.
+- The gallery header and search bar use the content column width, so a wide window no longer stretches them across the screen.
 
 ## 1.4.6
 

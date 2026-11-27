@@ -1,11 +1,11 @@
 {
   "name": "bookmark-archiver-for-x",
-  "version": "1.4.12",
+  "version": "1.4.13",
   "description": "Local-only export of your X bookmarks (metadata, photos, videos) with date-range filtering.",
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node tests/parser.test.cjs",
+    "test": "node tests/parser.test.cjs && node tests/gallery.test.cjs && node tests/retry.test.mjs",
     "archive": "node archive.mjs"
   },
   "engines": {

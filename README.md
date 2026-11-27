@@ -103,6 +103,11 @@ Options:
 
 - `--days=N`: keep only bookmarks whose tweet was posted in the last N days.
 - `--since=YYYY-MM-DD`: keep only bookmarks posted on or after this date.
+- `--retry-failed`: refetch only the URLs in `failures.json` next to `bookmarks.json`. Pass `--retry-failed=PATH` for a different file. Point the output folder at the library so the gallery you already open picks up the recovered files. A 404 or 410 is marked expired and is not fetched again.
+
+```
+node archive.mjs "C:\Users\you\Downloads\x-bookmarks\bookmarks.json" "C:\Users\you\Downloads\x-bookmarks" --retry-failed
+```
 
 The script writes the following to the output folder:
 

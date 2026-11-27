@@ -2,7 +2,7 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { spawnSync, spawn } from "node:child_process";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -40,8 +40,13 @@ function cutoffMs() {
 
 async function main() {
   if (flags.help || !existsSync(INPUT)) {
-    console.log("Usage: node archive.mjs <bookmarks.json> [outdir] [--days=N] [--since=YYYY-MM-DD]");
+    console.log("Usage: node archive.mjs <bookmarks.json> [outdir] [--days=N] [--since=YYYY-MM-DD] [--retry-failed[=path]]");
     if (!existsSync(INPUT)) { console.error(`\nInput not found: ${INPUT}`); process.exit(1); }
+    return;
+  }
+
+  if (flags["retry-failed"] !== undefined) {
+    await retryFailed();
     return;
   }
 
@@ -97,18 +102,7 @@ async function main() {
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   process.stdout.write("\n");
 
-  const index = records.map((r) => ({
-    ...r,
-    media: (r.media || []).map((m, idx) => {
-      const file = mediaName(r, m, idx + 1);
-      return { ...m, file: existsSync(join(MEDIADIR, file)) ? file : null };
-    })
-  }));
-
-  await writeFile(join(OUTDIR, "index.json"), JSON.stringify(index, null, 2));
-  await writeFile(join(OUTDIR, "bookmarks.ndjson"), index.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  await writeFile(join(OUTDIR, "index.csv"), toCsv(index));
-  await writeFile(join(OUTDIR, "index.html"), buildGallery(index, SUPPORT_URL));
+  await writeIndex(records);
 
   console.log("");
   console.log(`Saved:   ${ok}`);
@@ -126,19 +120,115 @@ function msOf(r) {
   return null;
 }
 
+export function isExpiredStatus(status) {
+  return status === 404 || status === 410;
+}
+
+// failures.json entries are { id, url } from the extension, plus { expired: true }
+// after a dead CDN link. Jobs are only the live URLs that still match a photo or video.
+export function jobsForFailures(records, failures) {
+  const want = new Map();
+  let skippedExpired = 0;
+  for (const f of failures) {
+    if (!f || !f.url || f.id == null) continue;
+    if (f.expired) { skippedExpired++; continue; }
+    want.set(`${f.id}\0${f.url}`, f);
+  }
+  const jobs = [];
+  for (const rec of records) {
+    let i = 0;
+    for (const m of rec.media || []) {
+      i++;
+      const key = `${rec.id}\0${m.url}`;
+      if (!want.has(key)) continue;
+      if (m.type !== "photo" && m.type !== "video") continue;
+      want.delete(key);
+      jobs.push({ rec, m, i, key });
+    }
+  }
+  return { jobs, unmatched: want.size, skippedExpired };
+}
+
+async function retryFailed() {
+  const failPath = flags["retry-failed"] === true
+    ? join(dirname(INPUT), "failures.json")
+    : String(flags["retry-failed"]);
+  if (!existsSync(failPath)) {
+    console.error(`failures file not found: ${failPath}`);
+    process.exit(1);
+  }
+  const failures = JSON.parse(await readFile(failPath, "utf8"));
+  if (!Array.isArray(failures)) {
+    console.error(`${failPath} must be a list`);
+    process.exit(1);
+  }
+  const records = JSON.parse(await readFile(INPUT, "utf8"));
+  await mkdir(MEDIADIR, { recursive: true });
+  const { jobs, unmatched, skippedExpired } = jobsForFailures(records, failures);
+  console.log(`${jobs.length} URL(s) to retry. ${skippedExpired} already expired. ${unmatched} not a photo or video in the library.`);
+
+  const outcomes = new Map();
+  async function worker() {
+    while (jobs.length) {
+      const job = jobs.shift();
+      outcomes.set(job.key, await handle(job));
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+
+  let recovered = 0, missing = 0, expired = skippedExpired;
+  const left = [];
+  for (const f of failures) {
+    if (!f || !f.url || f.id == null) continue;
+    if (f.expired) { left.push(f); continue; }
+    const key = `${f.id}\0${f.url}`;
+    const res = outcomes.get(key);
+    if (res === "ok" || res === "skip") { recovered++; continue; }
+    if (res === "expired") { expired++; left.push({ id: f.id, url: f.url, expired: true }); continue; }
+    missing++;
+    left.push({ id: f.id, url: f.url });
+  }
+  await writeFile(failPath, JSON.stringify(left, null, 2) + "\n");
+  await writeIndex(records);
+  console.log(`Recovered: ${recovered}`);
+  console.log(`Still missing: ${missing}`);
+  console.log(`Expired: ${expired}`);
+  console.log(`Output:  ${OUTDIR}/`);
+}
+
+async function writeIndex(records) {
+  const index = records.map((r) => ({
+    ...r,
+    media: (r.media || []).map((m, idx) => {
+      const file = mediaName(r, m, idx + 1);
+      return { ...m, file: existsSync(join(MEDIADIR, file)) ? file : null };
+    })
+  }));
+
+  await writeFile(join(OUTDIR, "index.json"), JSON.stringify(index, null, 2));
+  await writeFile(join(OUTDIR, "bookmarks.ndjson"), index.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  await writeFile(join(OUTDIR, "index.csv"), toCsv(index));
+  await writeFile(join(OUTDIR, "index.html"), buildGallery(index, SUPPORT_URL));
+}
+
+async function fetchMedia(url, out) {
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const r = await fetch(url);
+      if (isExpiredStatus(r.status)) return "expired";
+      if (r.ok) { await writeFile(out, Buffer.from(await r.arrayBuffer())); return "ok"; }
+    } catch (_) {}
+    if (attempt < MAX_RETRIES) await sleep(attempt * 800);
+  }
+  return "fail";
+}
+
 async function handle({ rec, m, i }) {
   const name = mediaName(rec, m, i);
   const out = join(MEDIADIR, name);
   if (existsSync(out)) return "skip";
   if (m.type === "photo" || m.type === "video") {
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        const r = await fetch(m.url);
-        if (r.ok) { await writeFile(out, Buffer.from(await r.arrayBuffer())); return "ok"; }
-      } catch (_) {}
-      await sleep(attempt * 800);
-    }
-    return "fail";
+    return fetchMedia(m.url, out);
   }
   if (m.type === "video_hls") {
     if (!hasFfmpeg) return "hls_skip";
@@ -183,4 +273,10 @@ function toCsv(index) {
   return head.join(",") + "\n" + rows.join("\n") + "\n";
 }
 
-main();
+function startedDirectly() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return import.meta.url === pathToFileURL(entry).href;
+}
+
+if (startedDirectly()) main();
